@@ -517,8 +517,9 @@ def tournament_select(
     """Select parents via tournament selection.
 
     For each slot (population_size - elitism_count), pick ``tournament_size``
-    random individuals and keep the one with the best first-objective fitness
-    (respecting the configured direction).
+    random individuals. All-finite objective vectors outrank non-finite ones.
+    Compare finite vectors lexicographically in the configured directions.
+    If none of the drawn vectors is finite, keep the first draw.
 
     Parameters
     ----------
@@ -542,6 +543,7 @@ def tournament_select(
         fitnesses, list(config.fitness.objective_directions)
     )
 
+    finite = [all(map(math.isfinite, fitness.objectives)) for fitness in fitnesses]
     selected: list[Program] = []
     pop_size = len(population)
 
@@ -549,8 +551,11 @@ def tournament_select(
         candidates = rng.choice(pop_size, size=config.tournament_size, replace=False)
         best_idx = candidates[0]
         for idx in candidates[1:]:
+            if not finite[idx]:
+                continue
             if (
-                _compare_objectives_lexicographic(
+                not finite[best_idx]
+                or _compare_objectives_lexicographic(
                     fitnesses[idx].objectives,
                     fitnesses[best_idx].objectives,
                     directions,

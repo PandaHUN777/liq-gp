@@ -335,6 +335,46 @@ class TestTournamentSelect:
         count = sum(1 for p in selected if p == worst_for_max)
         assert count > 10
 
+    @pytest.mark.parametrize("non_finite", [math.nan, math.inf, -math.inf])
+    @pytest.mark.parametrize("direction", ["maximize", "minimize"])
+    @pytest.mark.parametrize("draw", [(0, 1), (1, 0)])
+    def test_finite_score_wins_regardless_of_draw_order(
+        self, non_finite, direction, draw
+    ) -> None:
+        pop = _make_programs(10)
+        fit = [_make_fitness((non_finite,)), _make_fitness((2.0,))]
+        config = _tournament_config(
+            tournament_size=2,
+            fitness=FitnessConfig(
+                objectives=["score"], objective_directions=[direction]
+            ),
+        )
+        fit.extend([fit[1]] * 8)
+        rng = SimpleNamespace(choice=lambda *args, **kwargs: draw)
+        assert tournament_select(pop, fit, config, rng) == [pop[1]] * (
+            config.population_size - config.elitism_count
+        )
+
+    def test_non_finite_secondary_objective_cannot_win(self) -> None:
+        pop = _make_programs(10)
+        fit = [_make_fitness((10.0, math.nan)), _make_fitness((2.0, 5.0))]
+        config = _tournament_config(tournament_size=2)
+        fit.extend([fit[1]] * 8)
+        rng = SimpleNamespace(choice=lambda *args, **kwargs: (0, 1))
+        assert tournament_select(pop, fit, config, rng) == [pop[1]] * (
+            config.population_size - config.elitism_count
+        )
+
+    def test_all_non_finite_preserves_the_first_draw(self) -> None:
+        pop = _make_programs(10)
+        fit = [_make_fitness((math.nan,)), _make_fitness((math.inf,))]
+        config = _tournament_config(tournament_size=2)
+        fit.extend([fit[1]] * 8)
+        rng = SimpleNamespace(choice=lambda *args, **kwargs: (0, 1))
+        assert tournament_select(pop, fit, config, rng) == [pop[0]] * (
+            config.population_size - config.elitism_count
+        )
+
     def test_deterministic_with_seed(self) -> None:
         """Same seed produces identical selection."""
         pop = _make_programs(10)

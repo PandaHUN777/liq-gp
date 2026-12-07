@@ -360,11 +360,21 @@ restored = deserialize(data, registry)  # requires registry for primitive lookup
 Whole runs serialize the same way with `serialize_result(result)` and
 `deserialize_result(data, registry)`.
 
+## Tournament Selection
+
+Tournament selection compares objective vectors lexicographically using
+`FitnessConfig.objective_directions` (defaults to `["maximize"]`). Set
+`["minimize"]` explicitly when smaller objective values, such as a loss,
+are better. A candidate with any NaN or infinite objective loses to a
+candidate whose objectives are all finite. If every candidate drawn for a
+tournament has a non-finite objective, the first draw wins.
+
 ## Lexicase Selection
 
 `selection_mode="lexicase"` and `"lexicase_eps"` select on per-case scores
 the evaluator stores in `FitnessResult.metadata["slice_scores"]` as a
-`{case_id: score}` dict (missing or non-finite scores get `lexicase_nan_penalty`).
+`{case_id: score}` dict. Smaller per-case scores are better, regardless of
+`objective_directions`. Missing or non-finite scores get `lexicase_nan_penalty`.
 Cases can be down-sampled per selection (`lexicase_downsample_*`), and ε for
 the ε-lexicase variant comes from the median absolute deviation, a
 percentile, or zero (`lexicase_epsilon_*`). See the Operational Failure
