@@ -357,6 +357,77 @@ data = serialize(program)  # -> dict with schema_version
 restored = deserialize(data, registry)  # requires registry for primitive lookup
 ```
 
+Whole runs serialize the same way with `serialize_result(result)` and
+`deserialize_result(data, registry)`.
+
+## Lexicase Selection
+
+`selection_mode="lexicase"` and `"lexicase_eps"` select on per-case scores
+the evaluator stores in `FitnessResult.metadata["slice_scores"]` as a
+`{case_id: score}` dict (missing or non-finite scores get `lexicase_nan_penalty`).
+Cases can be down-sampled per selection (`lexicase_downsample_*`), and ε for
+the ε-lexicase variant comes from the median absolute deviation, a
+percentile, or zero (`lexicase_epsilon_*`). See the Operational Failure
+Mapping below for what is validated.
+
+## Quality-Diversity Archive
+
+`liq.gp.evolution.qd_archive.QDArchive` is a MAP-Elites-style archive. Each
+entry has objectives and behaviour descriptors; descriptors are binned over
+fixed bounds and each bin keeps up to `bin_capacity` occupants, replaced by
+Pareto dominance.
+
+```python
+from liq.gp.evolution.qd_archive import QDArchive
+
+archive = QDArchive(
+    n_dims=2,
+    bins_per_dim=10,  # or a per-dimension tuple
+    descriptor_bounds=((0.0, 1.0), (0.0, 1.0)),
+    objective_directions=["maximize"],
+)
+archive.insert(program, objectives=(0.8,), descriptors=(0.3, 0.7))
+archive.cell_of((0.3, 0.7))  # the bin insert would use
+parents = archive.sample(16, rng, coverage_weight=0.5)
+archive.coverage_report()  # fill ratio and per-dimension histograms
+payload = archive.to_dict()  # checkpoint; QDArchive.from_dict() restores
+```
+
+## Fixed-Length Array Evolution
+
+For genomes that are real-valued arrays rather than trees,
+`liq.gp.evolution.array_operators` and `array_design` provide the pieces
+(the caller owns the loop and declares what each position means):
+
+- `sobol_design(n, d, rng)` -- scrambled Sobol' initial points in `[0, 1]^d`
+- `uniform_crossover(p1, p2, rng)` -- position-wise recombination
+- `gaussian_mutation(values, low, high, scale, rng, bits=None)` -- bounded
+  mutation; positions marked in `bits` are flipped between 0 and 1 instead
+- `lognormal_scale_step(...)` -- self-adaptive mutation scale from parents
+- `reflect_unit(values)` -- reflect values back into `[0, 1]`
+
+## Regime Models and Smooth Gates
+
+`compile_regime_model_to_program(model, registry)` turns a regime model (a
+`BoolSeries` detector and gate, weighted `Series` experts, an optional `Series`
+risk scale) into one typed program:
+`risk * if(gate, if(detector, sum(w_i * expert_i), 0), 0)`. A plain `Program`
+is returned unchanged. Contract violations raise `RegimeModelContractError` or
+`RegimePrimitiveContractError` (both `RegimeCompilerError`).
+
+`liq.gp.primitives.smooth_gates` provides differentiable gating primitives --
+`smooth_gate`, `softmax_gate`, `hysteresis_gate`, `cooldown_gate` -- via
+`register_smooth_gate_primitives(registry)` or
+`make_default_gate_primitive_registry()`. `crossover_mode="module_preserving"`
+and the role-based constant settings above work on these regime structures.
+
+## Objective Vector Adapter
+
+`ObjectiveVectorAdapter` wraps an evaluator that returns ordered objective
+vectors and reduces them to one deterministic scalar fitness (direction-aware,
+non-negative `reduction_weights`, `invalid_penalty` for malformed output), for
+single-objective runs over multi-objective evaluators.
+
 ## Configuration Reference
 
 ### GPConfig
@@ -393,6 +464,18 @@ restored = deserialize(data, registry)  # requires registry for primitive lookup
 | `early_stop_patience` | None | Generations without improvement before stopping |
 | `early_stop_threshold` | 1e-6 | Minimum improvement to reset patience |
 | `seed_injection` | None | Optional `SeedInjectionConfig` for periodic injection |
+| `max_crossover_attempts` | 20 | Retries for a type- and depth-valid crossover before giving up |
+| `crossover_mode` | "standard" | "standard" subtree crossover, or "module_preserving" (swaps same-role regime modules only) |
+| `lexicase_downsample_policy` | "none" | "none", "random", or "informed" (keeps highest-weighted cases) |
+| `lexicase_downsample_cases` | None | Number of cases kept per selection when down-sampling |
+| `lexicase_downsample_min_cases` | 1 | Lower bound on cases kept |
+| `lexicase_epsilon_strategy` | "mad" | ε for `lexicase_eps`: "mad", "percentile", or "zero" |
+| `lexicase_epsilon_percentile` | 50.0 | Percentile used when the strategy is "percentile" |
+| `lexicase_nan_penalty` | 1e6 | Score substituted for NaN case scores |
+| `constant_opt_role_schedule` | all 1 | `ConstantRoleOptimizationSchedule`: per-role interval (gate, expert, risk, other) |
+| `constant_opt_role_bounds` | see below | `ConstantRoleOptimizationBounds`: per-role optimizer bounds |
+| `fitness` | `FitnessConfig()` | Objective names, directions, mini-batching |
+| `scheduler` | disabled | `SchedulerConfig` for bounded evaluation (see below) |
 
 Operator rates must sum to 1.0. All rates must be non-negative.
 
@@ -406,6 +489,37 @@ Operator rates must sum to 1.0. All rates must be non-negative.
 | `full_eval_interval` | 10 | Full evaluation every N generations |
 
 NSGA-II requires >= 2 objectives. Pareto parsimony requires NSGA-II selection.
+
+### ConstantRoleOptimizationBounds
+
+Constants are tagged with a role; each role gets its own optimizer bounds.
+
+| Parameter | Default |
+|-----------|---------|
+| `gate_threshold` | (0.0, 1.0) |
+| `gate_slope` | (0.1, 20.0) |
+| `expert_weight` | (0.0, 10.0) |
+| `risk_scale` | (0.0, 3.0) |
+| `enable_unbounded_for_unknown` | True |
+
+### SchedulerConfig
+
+Off by default: the evaluator receives the whole population in one call. When
+`enabled=True`, the engine splits the population into chunks and evaluates
+them with bounded concurrency, falling back to sequential evaluation (or
+failing, per `safe_fallback_mode`) on saturation. Per-generation metrics are
+reported in `GenerationStats.scheduler_metrics`.
+
+| Parameter | Default |
+|-----------|---------|
+| `enabled` | False |
+| `max_in_flight` | 4 |
+| `queue_capacity` | 16 |
+| `eval_batch_size` | 32 |
+| `eval_timeout_seconds` | 30.0 |
+| `memory_budget_mb` | 2048 |
+| `max_cpu_workers` | 1 |
+| `safe_fallback_mode` | "sequential" (or "fail") |
 
 ## Public API
 
@@ -446,8 +560,13 @@ from liq.gp import (
     validate_seed_programs,
     initialize_seeded_population,
     inject_seeds,
+    serialize_result,
+    deserialize_result,
+    ObjectiveVectorAdapter,
+    compile_regime_model_to_program,
     # Protocols
     FitnessEvaluator,
+    GenerationCallback,
     # Errors
     GPError,
     PrimitiveError,
@@ -456,6 +575,9 @@ from liq.gp import (
     EvolutionError,
     SerializationError,
     ConfigurationError,
+    RegimeCompilerError,
+    RegimeModelContractError,
+    RegimePrimitiveContractError,
 )
 ```
 
@@ -496,7 +618,7 @@ evaluation via backtesting, strategy adaptation.
 ## Development
 
 ```bash
-uv run pytest                         # run all tests (730+ tests, 95%+ coverage)
+uv run pytest                         # run all tests (~1000 tests)
 uv run pytest -m "not slow"           # skip performance tests
 uv run ruff check src/ tests/         # lint
 uv run ruff format src/ tests/        # format
@@ -506,7 +628,7 @@ uv run ty check src/                  # type check
 ## Operational Failure Mapping (Stage 6 hardening)
 
 - `selection_mode="lexicase"` without valid per-individual
-  `METADATA_KEY_SLICE_SCORES` fails fast with `ValueError`.
+  `metadata["slice_scores"]` fails fast with `ValueError`.
 - `metadata["raw_objectives"]` shape and `slice_scores` size are validated in the
   selector before tournament-like selection is attempted.
 - `parsimony_mode="disabled"` is required for some external evaluators that emit
